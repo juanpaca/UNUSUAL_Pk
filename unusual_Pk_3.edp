@@ -1,0 +1,517 @@
+
+/*
+ * UNUSUAL Method for Reaction-Diffusion Problems with Variable Coefficients for Pk, k>=1
+ * 
+ * Usage: mpirun -np 1 FreeFem++-mpi unusual_Pk.edp -meshLevel 4 -polyDegree 1
+ * 
+ * Author: Juan Pacazuca
+ * Date: July 2025
+ */
+
+// ==================== REQUIRED MODULES ====================
+load "qf11to25"      // High-order quadrature formulas
+load "iovtk"         // VTK export functionality
+load "lapack"        // Linear algebra routines
+load "Element_P3"    // P3 finite elements
+//load "PETSc"         // Parallel sparse solvers
+include "getARGV.idp"   // Command line argument parsing
+
+// ==================== MACROS ====================
+macro grad(u) [dx(u), dy(u)] // Gradient operator
+macro div(u, v) (dx(u) + dy(v)) // Divergence operator
+macro laplacian(u) (dxx(u) + dyy(u)) // Laplacian operator
+
+// ==================== INPUT PARAMETERS ====================
+
+    // Parse command line arguments with default values
+    int meshLevel = getARGV("-meshLevel", 4);
+    int polyDegree = getARGV("-polyDegree", 2);
+    real epsilon = getARGV("-epsilon", 1e-5);
+    real sigmaVal = getARGV("-sigmaVal", 1.0);
+    bool exportVTK = getARGV("-exportVTK", 1);
+    bool verbose = getARGV("-verbose", 1);
+    bool StabUN = getARGV("-StabUN", 1); // UNUSUAL stabilization flag, 0 for standard Galerkin
+    
+    // Parameter validation
+    if (meshLevel < 0 || (polyDegree < 1 || polyDegree >=4)  || epsilon <= 0 || sigmaVal <= 0 ) {
+        cout << "Invalid parameters. Please check the input values." << endl;
+        exit(1);
+    }
+
+
+// ==================== PROBLEM CONFIGURATION ====================
+real quadOrder = 25;    // Quadrature order for accuracy
+    
+{
+    
+    if (verbose) {
+        cout << "=== PROBLEM CONFIGURATION ===" << endl;
+        cout << "Mesh level: " << meshLevel << " (size: " << 2^meshLevel << "x" << 2^meshLevel << ")" << endl;
+        cout << "Diffusion coefficient (epsilon): " << epsilon << endl;
+        cout << "Reaction coefficient (sigma): " << sigmaVal << endl;
+        cout << "=============================" << endl;
+    }
+}
+
+// ==================== FILES TO EXPORT ERRORS ====================
+
+//ofstream errorEpsilon("error_epsilon_UNP2.txt");
+//errorEpsilon << "# epsilon   nDoF   maxDoFs   erroQuotient   L2_error   H1_semi_error   H1_error   " << endl;
+
+//ofstream errorData("error_data_UNP1.txt");
+//errorData << "# h   nDoF   PeK_max   L2_error   H1_semi_error   H1_error   Relative_H1_semi " << endl;
+
+//ofstream errorBeta("error_beta_UNP2.txt");
+//errorBeta << "# beta   beta*tau   nDoF   maxDoFs   L2_error   H1_semi_error " << endl;
+
+
+// ==================== PROBLEM COEFFICIENTS ====================
+
+    // For analytical solution with constant coefficients (works for both analytical solution)
+    //func real kappa() { return epsilon; }  
+    func real sigma() { return sigmaVal; }
+    
+    // For analytical solution with variable coefficients (work for the polynomial solution)
+    //func real kappa() { return x^3; }
+    //func real sigma() { return 8*x; }
+
+// ==================== ANALYTICAL SOLUTION (BOUNDARY LAYER) ====================
+
+/*
+    real const = sqrt(sigmaVal/epsilon);
+    
+    // Boundary layer solution
+    func uExact = (1.0/sigmaVal) * ((1.0/sinh(const)) * 
+                  (sinh(const*(x-1.0)) - sinh(const*x)) + 1.0);
+    
+    // Derivatives of exact solution
+    func dxuExact = (const/(sigmaVal*sinh(const))) * 
+                    (cosh(const*(x-1.0)) - cosh(const*x));
+    func dyuExact = 0.0;
+    func dxxuExact = (1/(epsilon*sinh(const))) * 
+                    (sinh(const*(x-1.0)) - sinh(const*x));
+    
+    // Right-hand side term
+    func sourceFunction = 1.0;
+*/
+
+// ==================== ANALYTICAL SOLUTION (VARIABLE COEFFICIENTS) ===========================
+
+/*
+    func uExact =  x^2*(1-x);
+    func dxuExact = x*(2-3*x);
+    func dyuExact = 0;
+    //func sourceFunction = 5*x^2; //Variable coefficients
+    func sourceFunction = sigma()*x^2*(1-x) - kappa()*(2 - 6*x); //constant coefficients
+*/
+    
+// ==================== HETEROGENEUS OSCILLATORY COEFFICIENTS ====================
+
+func real kappa(){
+    int ni = 7, nj = 7; //Number of squares in x and y direction
+    real r1=(1./32.)*(3./ni), k1=1e-6, k3=1e-6;
+    real r2=(1./16.)*(3./ni), k2=10000.0;
+
+    for(int j=0; j<=(nj-1); j++){
+        real yj=(2.*j+1.)/(2.*nj);
+        for(int i=0; i<=(ni-1); i++){
+            real xi=(2.*i+1.)/(2.*ni);
+            if((x>=(xi-r1)) && (x<=(xi+r1)) && (y>=(yj-r1)) && (y<=(yj+r1))){
+                // cout << k1 << " " << x << " " << y << "\n";
+                return k1;
+            }   
+            if( (x>=(xi-r2)) && (x<=(xi+r2)) && (y>=(yj-r2)) && (y<=(yj+r2))){
+                // cout << k2 << " " << x << " " << y << "\n";
+                return k2;
+            }
+        }
+    }
+    // cout << k3 << " " << x << " " << y << "\n";
+    return k3;
+}
+
+func real f(){
+    if(0 <= x <= 0.25){
+        return 1;
+    }else{
+        return (-4.0/3.0)*(x - 1);
+    }    
+}
+
+// ===================== SPE10 PARAMETERS ======================================
+
+
+
+//real s = 3000; //Scale factor
+real s = 1.0; //without scale factor
+
+/*
+func sourceFunction = 0.0;
+//Reading coeficients from a file
+int nrows;
+// string fileName = "spe_perm1.txt";
+string fileName = "layerSPE10/spe_perm36.txt";
+ifstream  file(fileName);
+
+// Read the matrix dimensions from the file
+file >> nrows;
+
+real[int] tabkappa(nrows);
+for(int i=0; i<nrows; i++){
+    file >> tabkappa(i);
+}
+
+//cout << "\ntabkappa:" << tabkappa << "\n";
+
+func real permLyr() {
+    real Lx = 1200.0;   // Physical domain size in x
+    real Ly = 2200.0;   // Physical domain size in y
+
+    real X = x*s;     // Map from scaled x to physical X
+    real Y = y*s;     // Map from scaled y to physical Y
+
+    real Nx = floor(X / Lx * 60); // Discretization in X
+    if(Nx >= 60){
+        Nx = 59;
+    }
+
+    real Ny = floor(Y / Ly * 220); // Discretization in Y
+    if(Ny >= 220){
+        Ny = 219;
+    }
+
+    int position = Nx + 60 * Ny;
+    return tabkappa(position);
+}
+
+func real kappa() {
+    return permLyr()/s^2;
+}
+
+*/
+
+// ======== FOR LOOP - convergence tests ====================
+//for(int meshLevel = 7 ; meshLevel <= 9; meshLevel++){
+
+// ==================== MESH CONSTRUCTION ====================
+mesh Th;
+{
+    // Domain definition: unit square [0,1]^2
+    real X0 = 0.0, Y0 = 0.0;
+    real X1 = 1.0, Y1 = 1.0;
+
+    // Domain definition for SPE10
+    //real X0 = 0.0, Y0 = 0.0;
+    //real X1 = 1200.0/s, Y1 = 2200.0/s;
+
+    // Create structured quadrilateral mesh
+    Th = square(2^meshLevel, 2^meshLevel, [X0 + (X1 - X0)*x, Y0 + (Y1 - Y0)*y]);
+    
+    if (verbose) {
+        cout << "Mesh created: " << Th.nt << " triangles, " << Th.nv << " vertices" << endl;
+        cout << "Mesh size h = " << Th.hmax / sqrt(2) << endl;
+    }
+}
+
+// ==================== FINITE ELEMENT SPACES ====================
+func Pk = P2;  // Polynomial space of degree k
+fespace Vh(Th, Pk);    // Solution and test function space
+fespace Ph(Th, P0);    // Piecewise constant space (for averages and stabilization parameters)
+
+
+    // ==================== FOR LOOP - epsilon TESTS ====================
+    
+
+    // ==================== ANALYTICAL SOLUTION (BOUNDARY LAYER) ====================
+
+//for (epsilon = 1e-2; epsilon >= 1e-6 - 1e-12; epsilon = epsilon/sqrt(10.0)){
+
+// For analytical solution with constant coefficients (works for both analytical solution)
+/*
+    func real kappa() { return epsilon; }  
+    func real sigma() { return sigmaVal; }
+    
+    real const = sqrt(sigmaVal/epsilon);
+    
+    // Boundary layer solution
+    func uExact = (1.0/sigmaVal) * ((1.0/sinh(const)) * 
+                  (sinh(const*(x-1.0)) - sinh(const*x)) + 1.0);
+    
+    // Derivatives of exact solution
+    func dxuExact = (const/(sigmaVal*sinh(const))) * 
+                    (cosh(const*(x-1.0)) - cosh(const*x));
+    func dyuExact = 0.0;
+    func dxxuExact = (1/(epsilon*sinh(const))) * 
+                    (sinh(const*(x-1.0)) - sinh(const*x));
+    
+    // Right-hand side term
+    func sourceFunction = 1.0;
+*/
+
+    // ==================== STABILIZATION (SECONDARY) COMPUTATIONS ====================
+    Ph sigmaMax, kappaMin, kappaMax, pNormKappa;
+    
+    real mk;
+    Vh kappaInterp = kappa();
+    {
+        if (polyDegree == 1) {
+            // P1 case
+            mk = 1.0/3.0;
+        } else if (polyDegree == 2) {
+            // P2 case
+            mk = 1.0/(48.0);
+        } else if (polyDegree == 3){
+            // P3 case
+            mk = 1.0/(149.1);
+        }
+
+        // Interpolate coefficients for extrema calculation
+        
+        Vh sigmaInterp = sigma();
+        //Ph areaTriangle = area;
+        
+        // Calculations on each triangle (min, max and estimations of infinity norms)
+
+        for (int K = 0; K < Th.nt; K++) {
+            mesh ThK = trunc(Th, nuTriangle == K);
+            fespace VhK(ThK, Pk);
+            
+            VhK kappaLocal = kappa();
+            VhK sigmaLocal = sigma();
+            VhK dxkappaLocal = dx(kappaLocal);
+            VhK dykappaLocal = dy(kappaLocal);
+            VhK gradkappaLocal = sqrt(dxkappaLocal^2 + dykappaLocal^2);
+            
+            kappaMin[][K] = kappaLocal[].min;
+            sigmaMax[][K] = sigmaLocal[].max;
+            kappaMax[][K] = kappaLocal[].max;
+
+            // W^{1,p} norm of kappa in K
+            real p = 70.0;
+            pNormKappa[][K] = (int2d(ThK, qforder = quadOrder)(
+                            kappaLocal^p   ) )^(2.0/p) 
+                            + ThK.hmax^2 *(int2d(ThK, qforder = quadOrder)(
+                            gradkappaLocal^p   ) )^(2.0/p) ;
+
+        }
+        
+            //cout << "pNormKappamax: " << pNormKappa[].max << endl;
+            //cout << "pNormKappamin: " << pNormKappa[].min << endl;
+
+    }
+
+    // ========================= TAU PARAMETER =========================
+    Ph tauStab;
+    Ph pecletNumber;
+
+    {
+        real beta = 0.85; //0.99 for P1, 0.85 for P2
+        pecletNumber = (2.0*kappaMin) / (mk * hTriangle^2 * sigmaMax);
+            
+        Ph maxPeclet = max(pecletNumber, 1.0);
+        tauStab = (beta * mk * hTriangle^2) / ( mk * sigmaMax * maxPeclet * hTriangle^2 + 2.0*(mk + 1)* (pNormKappa/kappaMin) );
+        //tauStab = (mk * hTriangle^2) / ( mk * sigmaMax * maxPeclet * hTriangle^2 + 2.0*(mk + 1)*beta* kappaMin );
+        
+        if (verbose) {
+            cout << "Max Peclet number: " << pecletNumber[].max << endl;
+            cout << "Maximum tau parameter: " << tauStab[].max << endl;
+        }
+    }
+
+
+
+// ==================== VARIATIONAL FORMULATION AND SYSTEM ASSEMBLY ====================
+
+//for(quadOrder = 5.0; quadOrder <= 20.0; quadOrder += 5.0){
+
+Vh uh, vh;
+
+{
+    if (verbose) cout << "Assembling variational formulation..." << endl;
+
+    if(!StabUN) tauStab = 0.0; //Galerkin case
+
+        // Bilinear form with UNUSUAL stabilization
+        varf bilinearFormUNUSUAL(uh, vh) = 
+            int2d(Th, qforder = quadOrder, optimize = 0)(
+                // Standard Galerkin terms
+                sigma()*uh*vh + kappa()*(grad(uh)'*grad(vh))
+                // UNUSUAL stabilization term
+                - tauStab * (sigma()*uh - grad(kappaInterp)'*grad(uh) - kappaInterp*laplacian(uh)) * 
+                            (sigma()*vh - grad(kappaInterp)'*grad(vh) - kappaInterp*laplacian(vh))
+            ) + on(1, uh = 0.0) 
+            + on(2, uh = 0.0)
+            + on(3, uh = 0.0)
+            + on(4, uh = 0.0);  
+        
+        varf linearFormUNUSUAL(uh, vh) = 
+            int2d(Th, qforder = quadOrder, optimize = 0)(
+                f()*vh 
+                - f()*tauStab * (sigma()*vh - grad(kappaInterp)'*grad(vh) - kappaInterp*laplacian(vh))
+            ) + on(1, uh = 0.0) 
+            + on(2, uh = 0.0)
+            + on(3, uh = 0.0)
+            + on(4, uh = 0.0);  
+              
+
+    if (verbose) cout << "Assembling linear system..." << endl;
+    
+    matrix A = bilinearFormUNUSUAL(Vh, Vh);
+    real[int] b = linearFormUNUSUAL(0, Vh);
+    
+    if (verbose) cout << "Solving linear system..." << endl;
+    
+    set(A, solver = sparsesolver);
+    uh[] = A^-1 * b;
+    
+    if (verbose) cout << "Solution computed successfully" << endl;
+}
+
+
+// ==================== ERROR ANALYSIS ====================
+
+/*
+real errorL2, errorH1semi, errorH1, errorEnergy, errorMax;
+
+{
+    if (verbose) cout << "Computing error measures..." << endl;
+    
+    if(StabUN){
+        // Alpha parameter for energy norm
+        Ph alphaK;
+        
+        alphaK = kappaMin / (mk*sigmaMax*hTriangle^2 + 2.0*kappaMin);
+        
+        errorEnergy = int2d(Th, qforder = quadOrder, optimize = 0)(
+        alphaK*sigma()*(uh - uExact)^2 + 
+        alphaK*kappa()*(dx(uh) - dxuExact)^2 + 
+        alphaK*kappa()*(dy(uh) - dyuExact)^2
+        );
+    }
+    
+    // Integral error norms
+    errorL2 = int2d(Th, qforder = quadOrder, optimize = 0)(
+        (uh - uExact)^2
+    );
+    
+    errorH1semi = int2d(Th, qforder = quadOrder, optimize = 0)(
+        (dx(uh) - dxuExact)^2 + (dy(uh) - dyuExact)^2
+    );
+    
+    errorH1 = errorL2 + errorH1semi;
+    
+    //Discrete maximum error
+    Vh ErrorInDoF = abs(uh - uExact); //Exact solution in the Vh space
+    errorMax = ErrorInDoF[].max; //Maximum discrete error
+}
+
+
+
+
+
+real errorCocient; //Ratio defined as H1semierror/H2u
+//We want to test that errorCocient <= Ch
+{
+    if(verbose) cout << "Computing error quotient..." << endl;
+    // Compute H1 semi-norm error
+    real errorH1semi = int2d(Th, qforder = quadOrder, optimize = 0)(
+        (dx(uh) - dxuExact)^2 + (dy(uh) - dyuExact)^2
+    );
+    // Compute H2 seminorm of the exact solution u
+    
+    real H2u = int2d(Th, qforder = quadOrder, optimize = 0)(
+        (dxxuExact)^2
+    );
+    
+    //Compute H1 seminorm of the exact solution u
+    real H1u = int2d(Th, qforder = quadOrder, optimize = 0)(
+        (dxuExact)^2 + (dyuExact)^2
+    );
+
+    errorCocient = sqrt(errorH1semi) / sqrt(H1u);
+
+}
+
+*/
+
+// ==================== RESULTS OUTPUT ====================
+{
+    cout << "=== NUMERICAL RESULTS ===" << endl;
+    cout << "Mesh size h: " << Th.hmax << endl;
+    cout << "Degrees of freedom: " << Vh.ndof << endl;
+    cout << "Maximum Peclet number: " << pecletNumber[].max << endl;
+    // cout << "Maximum discrete error: " << errorMax << endl;
+    // cout << "L2 error: " << sqrt(errorL2) << endl;
+    // cout << "H1 semi-norm error: " << sqrt(errorH1semi) << endl;
+    // cout << "H1 error: " << sqrt(errorH1) << endl;
+    // cout << "Energy norm error: " << sqrt(errorEnergy) << endl;
+    cout << "=========================" << endl;
+}
+
+// ==================== RESULTS EXPORT ====================
+
+//errorEpsilon << epsilon << "  " << Vh.ndof << "  " << errorMax << "  " << errorCocient << "  " << sqrt(errorL2) << "  " << sqrt(errorH1semi) << "  " << sqrt(errorH1) << endl;
+//errorData << Th.hmax << "  " << Vh.ndof << "  " << pecletNumber[].max  << "  " << sqrt(errorL2) << "  " << sqrt(errorH1semi) << "  " << sqrt(errorH1) << "  " << errorCocient << endl;
+
+//errorBeta << beta << "  "<< beta*tauStab[].max << "  " << Vh.ndof << "  " << errorMax << "  " << sqrt(errorL2) << "  " << sqrt(errorH1semi) << endl;
+
+
+
+
+// ==================== VTK EXPORT ====================
+{
+    if (exportVTK) {
+
+        if (verbose) cout << "Exporting solution to VTK..." << endl;
+        
+        // Create visualization mesh (P1 for compatibility)
+        int[int] dataOrder = [1];
+        string dataName = "NumericalSolution";
+        
+        mesh ThViz = trunc(Th, 1, split = 2^4);
+        fespace VhViz(ThViz, P1);
+        VhViz uhViz = uh;
+        
+        // Generate filename with parameters
+        if(StabUN){
+            string filename = "unusual_P" + polyDegree + 
+                            "_mesh" + meshLevel + 
+                            "_eps" + epsilon + "_quad" + quadOrder+ ".vtu";
+            
+            savevtk(filename, ThViz, uhViz, 
+                dataname = dataName, order = dataOrder);
+        }else{
+            string filename = "galerkin_P" + polyDegree + 
+                            "_mesh" + meshLevel + 
+                            "_eps" + epsilon + "_quad" + quadOrder+ ".vtu";
+            
+            savevtk(filename, ThViz, uhViz, 
+                dataname = dataName, order = dataOrder);
+        }
+
+        //if (verbose) cout << "Solution exported to: " << filename << endl;
+        
+        //savevtk("kappa_adim.vtu", ThViz, kappa(), 
+        //        dataname = "Kappa", order = dataOrder);
+        
+        // Export exact solution for comparison
+        /*
+        VhViz uExactViz = uExact;
+        string filenameExact = "exact_solution"+"eps"+epsilon+".vtu";
+        savevtk(filenameExact, ThViz, uExactViz, 
+                dataname = "ExactSolution", order = dataOrder);
+        */
+        
+    }
+}
+
+
+// ==================== MEMORY CLEANUP ====================
+    {
+        if (verbose) cout << "Computation completed successfully!" << endl;
+    }
+
+
+//}
+
+
