@@ -24,13 +24,13 @@ The method is designed to handle problems with strong discontinuities or large v
 A working installation of **FreeFEM++** with the following modules:
 
 - `qf11to25` – high-order quadrature formulas  
-- `iovtk` – VTK output support  
-- `lapack` – linear algebra routines  
+- `iovtk` – VTK output support for visualization  
 - `Element_P3` – for P3 finite elements  
 - `getARGV.idp` – command-line argument parsing  
 
 Optional:
 - `PETSc` – for parallel sparse solvers
+- `lapack` – linear algebra routines 
 
 ---
 
